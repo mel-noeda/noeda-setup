@@ -1,17 +1,23 @@
 #!/usr/bin/env bash
-# Noeda developer workstation - set up Ubuntu in WSL2 with everything needed for noe.
+# Noeda developer workstation - install the noe toolchain in an Ubuntu VM (WSL2 or Lima).
 #
 # Run INSIDE Ubuntu as your normal user (not root). sudo will ask for your Linux password.
-#   bash 02-setup-ubuntu.sh
+#   bash 02-install-toolchain.sh              # WSL (Windows)
+#   bash 02-install-toolchain.sh --headless   # Lima VM (macOS, Linux); 01-install-lima.sh runs this
 #
-# Safe to run again: every step checks what is already there.
+# Safe to run again: every step checks what is already there and installs only what is missing
+# or at the wrong version. A summary at the end lists each component and what was done.
 # Interactive steps: sudo password, Git name/email, SSH key passphrase, GitHub sign-in.
 #
 # Installs / configures:
 #   apt (official vendor repos): Docker Engine + Compose + Buildx, VS Code, Cursor, GitHub CLI (gh),
-#                                Git, and the libraries needed to build Python later with pyenv.
-#                                pyenv and Python are NOT installed: the developer sets them up
-#                                after cloning noe.
+#                                Git, Google Cloud CLI, PostgreSQL client, and the libraries
+#                                pyenv needs to build Python.
+#   noe toolchain:               after cloning noe, at the versions pinned in its dev/versions.env:
+#                                Node.js, pnpm, Dapr CLI + daprd, OpenFGA CLI, Terraform,
+#                                pyenv + Python, and companion_backend/.venv with the backend
+#                                requirements. The VM can then run noe outside a dev container
+#                                (companion_backend/run_backend.sh) as well as in one.
 #   SSH:                         ed25519 key, systemd ssh-agent, key registered on GitHub.
 #                                The noe dev container forwards this agent, so Git works inside it.
 #   WSL:                         /etc/wsl.conf (systemd on, Windows PATH not appended)
@@ -24,14 +30,15 @@
 #                                in the Windows ~/.ssh/config, written by this script).
 #                                --no-ssh-server skips it.
 #
-# --headless: for an Ubuntu VM with no desktop (Lima or OrbStack on macOS, a VM on a Linux host).
+# --headless: for an Ubuntu VM with no desktop (Lima on macOS or Linux).
 #   Skips the WSL checks and settings, the editors and the browser. The editor runs on the host
-#   and connects to the VM with Remote-SSH. Docker, Git, gh, SSH and the noe checkout are set up
-#   as usual. See macos/ and docs/NOTES.md. (Sketch: not yet tested on a real VM.)
+#   and connects to the VM with Remote-SSH. Docker, Git, gh, SSH, the noe checkout and the
+#   toolchain are set up as usual. See 01-install-lima.sh and docs/NOTES.md.
 
 set -euo pipefail
 
 NOE_DIR="${NOE_DIR:-$HOME/work/noe}"
+VM_NAME="${NOEDA_VM_NAME:-noe}"   # the Lima VM's name, passed in by 01-install-lima.sh
 NOE_REPO_SSH="git@github.com:Noeda-AI/noe.git"
 BLOCK_BEGIN="# >>> noeda-setup >>>"
 BLOCK_END="# <<< noeda-setup <<<"
@@ -49,8 +56,8 @@ USAGE="Usage: bash $(basename "$0") [--quiet] [--mirror CC] [--no-ssh-server]
   --mirror CC      use the Ubuntu country mirror CC.archive.ubuntu.com (e.g. de, ch, uk, us)
                    instead of archive.ubuntu.com - use it when 'apt-get update' hangs at
                    'Waiting for headers'
-  --headless       Ubuntu VM without a desktop (Lima/OrbStack on macOS, a VM on Linux): no WSL
-                   settings, no editors, no browser. Connect your editor with Remote-SSH instead.
+  --headless       Ubuntu VM without a desktop (Lima on macOS or Linux): no WSL settings, no
+                   editors, no browser. Connect your editor with Remote-SSH instead.
   --no-ssh-server  (WSL) do not install the SSH server. By default the script runs openssh-server
                    on 127.0.0.1:${SSH_PORT} (keys only) and adds a 'noe-wsl' host to your Windows
                    ~/.ssh/config, so Cursor/VS Code installed on Windows can use Remote-SSH.
@@ -126,6 +133,10 @@ info() { printf '  %s\n' "$*"; }
 warn() { printf '\033[1;33m  WARNING: %s\033[0m\n' "$*"; }
 die()  { printf '\033[1;31mERROR: %s\033[0m\n' "$*" >&2; exit 1; }
 
+# One line per component for the summary printed at the end.
+SUMMARY=()
+record() { SUMMARY+=("$(printf '%-20s %-16s %s' "$1" "$2" "$3")"); }   # component version action
+
 NEEDS_RESTART=0
 
 # The Linux 'cursor' (and 'code') launchers detect WSL and stop at a hidden
@@ -139,7 +150,7 @@ step "Preflight"
 IS_WSL=0
 grep -qi microsoft /proc/version && IS_WSL=1
 if [ "$IS_WSL" -eq 0 ] && [ "$HEADLESS" -eq 0 ]; then
-    die "This is not WSL. On an Ubuntu VM without a desktop (Lima, OrbStack, a VM on Linux), run with --headless."
+    die "This is not WSL. In a Lima VM (macOS, Linux), run with --headless; 01-install-lima.sh does this for you."
 fi
 ENV_LABEL="WSL"; [ "$IS_WSL" -eq 1 ] || ENV_LABEL="VM"
 . /etc/os-release
@@ -181,6 +192,9 @@ if [ "$IS_WSL" -eq 1 ]; then
     ensure_wsl_conf boot systemd true
     # Keep Windows programs (git.exe, code.exe, ...) out of the Linux PATH.
     ensure_wsl_conf interop appendWindowsPath false
+    # Keep /etc/hosts across restarts: noe's run_backend.sh needs 'dapr-scheduler' -> 127.0.0.1
+    # there (added further down). WSL otherwise rewrites the file from Windows at every start.
+    ensure_wsl_conf network generateHosts false
 fi
 
 # ---------------------------------------------------------------- apt sources
@@ -208,12 +222,14 @@ apt_install \
     ca-certificates curl gnupg git openssh-client procps file build-essential \
     libssl-dev zlib1g-dev libbz2-dev libreadline-dev libsqlite3-dev libncursesw5-dev \
     xz-utils tk-dev libxml2-dev libxmlsec1-dev libffi-dev liblzma-dev \
-    xdg-utils
+    xdg-utils unzip jq lsof postgresql-client
 info "git $(git --version | awk '{print $3}')"
+record git "$(git --version | awk '{print $3}')" apt
+record psql "$(psql --version | awk '{print $3}')" "apt (Ubuntu's own client)"
 
 # ---------------------------------------------------------------- vendor apt repos
-if [ "$HEADLESS" -eq 1 ]; then step "Vendor apt repositories (Docker, GitHub CLI)"
-else step "Vendor apt repositories (Docker, VS Code, Cursor, GitHub CLI)"; fi
+if [ "$HEADLESS" -eq 1 ]; then step "Vendor apt repositories (Docker, GitHub CLI, Google Cloud CLI)"
+else step "Vendor apt repositories (Docker, VS Code, Cursor, GitHub CLI, Google Cloud CLI)"; fi
 sudo install -d -m 0755 /etc/apt/keyrings /usr/share/keyrings
 
 add_key() {   # url dest
@@ -269,11 +285,23 @@ fi   # not headless
 add_key https://cli.github.com/packages/githubcli-archive-keyring.gpg /etc/apt/keyrings/githubcli-archive-keyring.gpg
 write_source /etc/apt/sources.list.d/github-cli.list "deb [arch=${ARCH} signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main"
 
+# Google Cloud CLI (https://cloud.google.com/sdk/docs/install#deb). Google's own file and key
+# names, as noe's install_toolchain.sh uses: apt rejects one repository with two Signed-By keys.
+if [ ! -s /usr/share/keyrings/cloud.google.gpg ]; then
+    curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg | gpg --dearmor | sudo tee /usr/share/keyrings/cloud.google.gpg >/dev/null
+    sudo chmod a+r /usr/share/keyrings/cloud.google.gpg
+    info "key: /usr/share/keyrings/cloud.google.gpg"
+fi
+write_source /etc/apt/sources.list.d/google-cloud-sdk.list "deb [signed-by=/usr/share/keyrings/cloud.google.gpg] https://packages.cloud.google.com/apt cloud-sdk main"
+
 apt_update
 apt_install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
-if [ "$HEADLESS" -eq 1 ]; then apt_install gh
-else apt_install code cursor gh; fi
+if [ "$HEADLESS" -eq 1 ]; then apt_install gh google-cloud-cli
+else apt_install code cursor gh google-cloud-cli; fi
 info "gh $(gh --version | head -1 | awk '{print $3}')"
+record docker "$(docker --version | awk '{print $3}' | tr -d ,)" apt
+record gh "$(gh --version | head -1 | awk '{print $3}')" apt
+record gcloud "$(gcloud --version 2>/dev/null | awk '/^Google Cloud SDK/{print $4}')" apt
 
 # ---------------------------------------------------------------- browser (optional)
 [ "$HEADLESS" -eq 1 ] || step "Browser for development ($BROWSER_CHOICE)"
@@ -355,17 +383,23 @@ $SSH_SOCK_LINE
 if [[ \$- == *i* ]] && [ -S \"\$SSH_AUTH_SOCK\" ] && [ -f \"\$HOME/.ssh/id_ed25519\" ]; then
     ssh-add -l >/dev/null 2>&1 || ssh-add \"\$HOME/.ssh/id_ed25519\"
 fi"
+BLOCK_PYENV='# pyenv: the Python that companion_backend/.venv is built from.
+export PYENV_ROOT="$HOME/.pyenv"
+[ -d "$PYENV_ROOT/bin" ] && export PATH="$PYENV_ROOT/bin:$PATH"
+command -v pyenv >/dev/null 2>&1 && eval "$(pyenv init - bash)"'
 if [ "$HEADLESS" -eq 1 ]; then
     BLOCK="$BLOCK_BEGIN
-# Managed by noeda-setup/02-setup-ubuntu.sh --headless - edits inside this block are overwritten.
+# Managed by noeda-setup/02-install-toolchain.sh --headless - edits inside this block are overwritten.
 $BLOCK_SSH
+$BLOCK_PYENV
 $BLOCK_END"
 else
     BLOCK="$BLOCK_BEGIN
-# Managed by noeda-setup/02-setup-ubuntu.sh - edits inside this block are overwritten.
+# Managed by noeda-setup/02-install-toolchain.sh - edits inside this block are overwritten.
 # Linux VS Code/Cursor via WSLg on purpose: skip their 'install the Windows app instead' prompt.
 export DONT_PROMPT_WSL_INSTALL=1
 $BLOCK_SSH
+$BLOCK_PYENV
 # Browser for links from gh, Cursor/VS Code sign-in, etc. (choose with --browser).
 export BROWSER=\"$BROWSER_CMD\"
 $BLOCK_END"
@@ -460,7 +494,7 @@ ssh-keygen -F github.com >/dev/null || ssh-keyscan -t ed25519 github.com 2>/dev/
 
 # ---------------------------------------------------------------- ssh server
 # For editors that run on the host and connect with Remote-SSH: Windows Cursor/VS Code (WSL), or
-# the macOS editor (--headless VMs). Their server process starts over a non-interactive SSH
+# the macOS or Linux host editor (--headless Lima VMs). Their server process starts over a non-interactive SSH
 # session, which never reads the ~/.bashrc block (Ubuntu's .bashrc returns early), and noe's
 # devcontainer_init.sh mounts whatever SSH_AUTH_SOCK that process has. So sshd sets it for every
 # session, from ~/.ssh/environment. File name 10-: sshd keeps the first value it reads, and
@@ -474,12 +508,12 @@ if [ "$HEADLESS" -eq 1 ]; then
     step "SSH server (for Remote-SSH from the host)"
     write_ssh_environment
     if [ -d /etc/ssh/sshd_config.d ]; then
-        printf '# Managed by noeda-setup/02-setup-ubuntu.sh\nPermitUserEnvironment SSH_AUTH_SOCK\n' \
+        printf '# Managed by noeda-setup/02-install-toolchain.sh\nPermitUserEnvironment SSH_AUTH_SOCK\n' \
             | sudo tee "$SSHD_CONF" >/dev/null
         sudo systemctl reload ssh 2>/dev/null || sudo systemctl reload sshd 2>/dev/null || true
         info "sshd sets SSH_AUTH_SOCK for SSH sessions (~/.ssh/environment)"
     else
-        info "no sshd in this VM (OrbStack?): SSH_AUTH_SOCK only comes from the ~/.bashrc block"
+        info "no sshd in this VM: SSH_AUTH_SOCK only comes from the ~/.bashrc block"
     fi
     sudo loginctl enable-linger "$USER" && info "systemd user services kept running (linger)"
 elif [ "$SSH_SERVER" -eq 1 ]; then
@@ -488,7 +522,7 @@ elif [ "$SSH_SERVER" -eq 1 ]; then
     write_ssh_environment
     # Only reachable from this PC. Windows editors connect through 'wsl.exe ... nc' (ProxyCommand
     # below), which also starts WSL if it is not running and keeps it running while connected.
-    printf '%s\n' "# Managed by noeda-setup/02-setup-ubuntu.sh - overwritten on every run." \
+    printf '%s\n' "# Managed by noeda-setup/02-install-toolchain.sh - overwritten on every run." \
         "Port ${SSH_PORT}" \
         "ListenAddress 127.0.0.1" \
         "PasswordAuthentication no" \
@@ -532,7 +566,7 @@ elif [ "$SSH_SERVER" -eq 1 ]; then
         mkdir -p "$WIN_HOME/.ssh"
         if ! grep -qE '^Host[[:space:]]+noe-wsl([[:space:]]|$)' "$WIN_SSH_CONFIG" 2>/dev/null; then
             [ ! -s "$WIN_SSH_CONFIG" ] || [ -z "$(tail -c1 "$WIN_SSH_CONFIG")" ] || printf '\r\n' >> "$WIN_SSH_CONFIG"
-            printf '%s\r\n' "" "# Added by noeda-setup/02-setup-ubuntu.sh: Ubuntu in WSL, for Remote-SSH." \
+            printf '%s\r\n' "" "# Added by noeda-setup/02-install-toolchain.sh: Ubuntu in WSL, for Remote-SSH." \
                 "Host noe-wsl" \
                 "  HostName 127.0.0.1" \
                 "  Port ${SSH_PORT}" \
@@ -593,7 +627,8 @@ fi   # not headless
 
 # ---------------------------------------------------------------- noe checkout
 step "noe checkout ($NOE_DIR)"
-if [ -d "$NOE_DIR/.git" ]; then
+# .git is a file, not a directory, in a worktree or a bare-repository layout.
+if [ -e "$NOE_DIR/.git" ]; then
     if [ "$(git -C "$NOE_DIR" remote get-url origin)" != "$NOE_REPO_SSH" ]; then
         git -C "$NOE_DIR" remote set-url origin "$NOE_REPO_SSH"
         info "origin switched to SSH ($NOE_REPO_SSH)"
@@ -604,27 +639,217 @@ else
 fi
 git -C "$NOE_DIR" fetch --quiet origin && info "fetch over SSH: OK"
 
+# The working tree that holds dev/versions.env: $NOE_DIR itself, or, when $NOE_DIR is a bare
+# repository with worktrees (~/work/noe/.bare, ~/work/noe/main, ...), the worktree on main.
+NOE_CHECKOUT="$NOE_DIR"
+if [ ! -f "$NOE_CHECKOUT/dev/versions.env" ]; then
+    NOE_CHECKOUT="$(git -C "$NOE_DIR" worktree list --porcelain 2>/dev/null \
+        | awk '/^worktree /{w=substr($0,10)} $0=="branch refs/heads/main"{print w; exit}')"
+fi
+VERSIONS_FILE="$NOE_CHECKOUT/dev/versions.env"
+[ -n "$NOE_CHECKOUT" ] && [ -f "$VERSIONS_FILE" ] \
+    || die "dev/versions.env not found in $NOE_DIR (or a worktree on main). The toolchain versions come from that file."
+info "toolchain versions from $VERSIONS_FILE"
+
+# ---------------------------------------------------------------- noe toolchain
+# The same tools and pins as noe's dev image (.devcontainer/toolchain/linux/), installed on the VM
+# so noe also runs here outside a dev container. noe's own install_toolchain.sh is not used: its
+# Linux installers expect an image build (root, a 'vscode' user, /tmp/reqs, /opt/venv).
+pin() {   # KEY -> value from dev/versions.env; exits when unset
+    local v
+    v="$(sed -n "s/^$1=//p" "$VERSIONS_FILE" | tail -n 1 | tr -d "\"' \r")"
+    [ -n "$v" ] || die "$1 is not set in $VERSIONS_FILE"
+    printf '%s' "$v"
+}
+NODE_VERSION="$(pin NODE_VERSION)"
+PNPM_VERSION="$(pin PNPM_VERSION)"
+DAPR_CLI_VERSION="$(pin DAPR_CLI_VERSION)"
+DAPR_VERSION="$(pin DAPR_VERSION)"
+FGA_CLI_VERSION="$(pin FGA_CLI_VERSION)"
+TERRAFORM_VERSION="$(pin TERRAFORM_VERSION)"
+PYTHON_VERSION="$(pin PYTHON_VERSION)"
+case "$ARCH" in
+    amd64|arm64) ;;
+    *) die "The noe toolchain has no builds for $ARCH (amd64 and arm64 only)." ;;
+esac
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+# record_tool NAME WANTED HAD: "present" when nothing changed, else what was installed or replaced.
+record_tool() {
+    if [ "$3" = "$2" ]; then record "$1" "$2" present
+    elif [ -z "$3" ]; then record "$1" "$2" installed
+    else record "$1" "$2" "updated (was $3)"; fi
+}
+
+step "Node.js $NODE_VERSION and pnpm $PNPM_VERSION"
+had="$(node --version 2>/dev/null | sed 's/^v//' || true)"
+if [ "$had" != "$NODE_VERSION" ]; then
+    node_arch=x64; [ "$ARCH" = arm64 ] && node_arch=arm64
+    name="node-v${NODE_VERSION}-linux-${node_arch}.tar.xz"
+    curl -fsSL -o "$WORK/$name" "https://nodejs.org/dist/v${NODE_VERSION}/${name}"
+    curl -fsSL -o "$WORK/SHASUMS256.txt" "https://nodejs.org/dist/v${NODE_VERSION}/SHASUMS256.txt"
+    (cd "$WORK" && grep " ${name}\$" SHASUMS256.txt | sha256sum -c --quiet -) || die "Node.js checksum mismatch"
+    sudo tar -xJf "$WORK/$name" -C /usr/local --strip-components=1 \
+        --exclude=CHANGELOG.md --exclude=README.md --exclude=LICENSE
+    hash -r
+fi
+record_tool node "$NODE_VERSION" "$had"
+info "node $(node --version)"
+# pnpm through npm, not Corepack, as in noe's image (pnpm 12 no longer ships what Corepack starts).
+had="$(pnpm --version 2>/dev/null || true)"
+if [ "$had" != "$PNPM_VERSION" ]; then
+    sudo /usr/local/bin/npm install -g --no-fund --no-audit "pnpm@${PNPM_VERSION}" >/dev/null
+    hash -r
+fi
+record_tool pnpm "$PNPM_VERSION" "$had"
+info "pnpm $(pnpm --version)"
+
+step "Dapr CLI $DAPR_CLI_VERSION and daprd $DAPR_VERSION"
+had="$(dapr --version 2>/dev/null | awk '/^CLI version/{print $3}' || true)"
+if [ "$had" != "$DAPR_CLI_VERSION" ]; then
+    curl -fsSL -o "$WORK/dapr.tar.gz" \
+        "https://github.com/dapr/cli/releases/download/v${DAPR_CLI_VERSION}/dapr_linux_${ARCH}.tar.gz"
+    mkdir -p "$WORK/dapr" && tar -xzf "$WORK/dapr.tar.gz" -C "$WORK/dapr"
+    sudo install -m 0755 "$(find "$WORK/dapr" -type f -name dapr -print -quit)" /usr/local/bin/dapr
+    hash -r
+fi
+record_tool dapr "$DAPR_CLI_VERSION" "$had"
+# Slim init: daprd in ~/.dapr/bin, no Docker containers. Copied to /usr/local/bin like noe's image.
+had="$("$HOME/.dapr/bin/daprd" --version 2>/dev/null || true)"
+if [ "$had" != "$DAPR_VERSION" ]; then
+    [ ! -d "$HOME/.dapr" ] || dapr uninstall >/dev/null 2>&1 || true
+    dapr init --slim --runtime-version "$DAPR_VERSION"
+fi
+sudo cmp -s "$HOME/.dapr/bin/daprd" /usr/local/bin/daprd \
+    || sudo install -m 0755 "$HOME/.dapr/bin/daprd" /usr/local/bin/daprd
+record_tool daprd "$DAPR_VERSION" "$had"
+
+step "OpenFGA CLI $FGA_CLI_VERSION and Terraform $TERRAFORM_VERSION"
+had="$(fga version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
+if [ "$had" != "$FGA_CLI_VERSION" ]; then
+    curl -fsSL -o "$WORK/fga.tar.gz" \
+        "https://github.com/openfga/cli/releases/download/v${FGA_CLI_VERSION}/fga_${FGA_CLI_VERSION}_linux_${ARCH}.tar.gz"
+    mkdir -p "$WORK/fga" && tar -xzf "$WORK/fga.tar.gz" -C "$WORK/fga"
+    sudo install -m 0755 "$(find "$WORK/fga" -type f -name fga -print -quit)" /usr/local/bin/fga
+    hash -r
+fi
+record_tool fga "$FGA_CLI_VERSION" "$had"
+had="$(terraform version -json 2>/dev/null | jq -r .terraform_version 2>/dev/null || true)"
+if [ "$had" != "$TERRAFORM_VERSION" ]; then
+    name="terraform_${TERRAFORM_VERSION}_linux_${ARCH}.zip"
+    base="https://releases.hashicorp.com/terraform/${TERRAFORM_VERSION}"
+    curl -fsSL -o "$WORK/$name" "$base/$name"
+    curl -fsSL -o "$WORK/SHA256SUMS" "$base/terraform_${TERRAFORM_VERSION}_SHA256SUMS"
+    (cd "$WORK" && grep "  ${name}\$" SHA256SUMS | sha256sum -c --quiet -) || die "Terraform checksum mismatch"
+    unzip -q -o "$WORK/$name" terraform -d "$WORK"
+    sudo install -m 0755 "$WORK/terraform" /usr/local/bin/terraform
+    hash -r
+fi
+record_tool terraform "$TERRAFORM_VERSION" "$had"
+
+step "pyenv and Python $PYTHON_VERSION"
+export PYENV_ROOT="$HOME/.pyenv"
+if [ -x "$PYENV_ROOT/bin/pyenv" ]; then
+    # Newer pyenv knows newer patch releases, which 'pyenv install 3.12' then picks.
+    if [ -d "$PYENV_ROOT/.git" ]; then
+        git -C "$PYENV_ROOT" pull --quiet --ff-only || warn "could not update pyenv in $PYENV_ROOT"
+    fi
+    pyenv_action=present
+elif [ -e "$PYENV_ROOT" ]; then
+    die "$PYENV_ROOT exists but has no bin/pyenv (left over from a Homebrew pyenv?). Move it aside and run again."
+else
+    git clone --quiet --depth 1 https://github.com/pyenv/pyenv.git "$PYENV_ROOT"
+    pyenv_action=installed
+fi
+export PATH="$PYENV_ROOT/bin:$PATH"
+eval "$(pyenv init - bash)"
+record pyenv "$(pyenv --version | awk '{print $2}')" "$pyenv_action"
+# 'pyenv install 3.12' resolves to the newest 3.12 patch; --skip-existing keeps an installed one.
+had_pythons="$(pyenv versions --bare)"
+pyenv install --skip-existing "$PYTHON_VERSION"
+PY_FULL="$(PYENV_VERSION="$PYTHON_VERSION" pyenv exec python -c 'import platform; print(platform.python_version())')"
+case $'\n'"$had_pythons"$'\n' in
+    *$'\n'"$PY_FULL"$'\n'*) record python "$PY_FULL" present ;;
+    *) record python "$PY_FULL" "installed (pyenv build)" ;;
+esac
+if [ "$(pyenv global)" = system ]; then
+    pyenv global "$PYTHON_VERSION"
+    info "pyenv global $PYTHON_VERSION"
+fi
+
+step "Backend virtualenv (companion_backend/.venv)"
+BACKEND="$NOE_CHECKOUT/companion_backend"
+VENV="$BACKEND/.venv"
+REQS=(requirements.txt requirements_api.txt requirements_dev.txt)   # the set noe's image installs
+for req in "${REQS[@]}"; do [ -f "$BACKEND/$req" ] || die "$BACKEND/$req not found"; done
+# Every requirements file, so a change in an included one (requirements_voice.txt) also counts.
+REQS_HASH="$(cat "$BACKEND"/requirements*.txt | sha256sum | cut -c1-64)"
+STAMP="$VENV/.noeda-setup-requirements.sha256"
+want_minor="$(printf '%s' "$PYTHON_VERSION" | cut -d. -f1-2)"
+venv_minor="$("$VENV/bin/python" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || true)"
+venv_action=present
+if [ -n "$venv_minor" ] && [ "$venv_minor" != "$want_minor" ]; then
+    info "existing venv is Python $venv_minor, not $want_minor: recreating it"
+    rm -rf "$VENV"
+fi
+if [ ! -x "$VENV/bin/python" ]; then
+    PYENV_VERSION="$PYTHON_VERSION" pyenv exec python -m venv "$VENV"
+    venv_action=created
+fi
+if [ "$(cat "$STAMP" 2>/dev/null || true)" != "$REQS_HASH" ]; then
+    info "installing the backend requirements (several minutes on a first run)..."
+    "$VENV/bin/pip" install --quiet --upgrade pip
+    req_args=(); for req in "${REQS[@]}"; do req_args+=(-r "$BACKEND/$req"); done
+    (cd "$BACKEND" && "$VENV/bin/pip" install --quiet "${req_args[@]}")
+    printf '%s\n' "$REQS_HASH" > "$STAMP"
+    [ "$venv_action" = created ] || venv_action="requirements updated"
+fi
+record ".venv" "Python $("$VENV/bin/python" -c 'import platform; print(platform.python_version())')" "$venv_action"
+
+step "Host settings for run_backend.sh"
+# Sidecars started on this machine dial the Dapr scheduler by its Compose name.
+SCHED_SCRIPT="$BACKEND/scripts/infra/add_dapr_scheduler_host.sh"
+if [ -f "$SCHED_SCRIPT" ]; then
+    bash "$SCHED_SCRIPT" | sed 's/^/  /' || warn "could not map dapr-scheduler to 127.0.0.1 in /etc/hosts"
+fi
+
 # ---------------------------------------------------------------- done
 step "Done"
-if [ "$HEADLESS" -eq 1 ]; then
-    if [ "$NEEDS_RESTART" -eq 1 ]; then
-        warn "Restart the VM so the docker group applies (Lima: limactl stop noe && limactl start noe; OrbStack: orb restart noe)."
+printf '  %-20s %-16s %s\n' COMPONENT VERSION ACTION
+printf '  %s\n' "${SUMMARY[@]}"
+echo
+if [ "$NEEDS_RESTART" -eq 1 ]; then
+    if [ "$HEADLESS" -eq 1 ]; then
+        warn "Restart the VM so the docker group applies (on the host: limactl stop $VM_NAME && limactl start $VM_NAME)."
+    else
+        warn "Restart WSL to apply wsl.conf / docker group: in Windows PowerShell run  wsl --shutdown"
+        info "then open Ubuntu again."
     fi
+fi
+LOCAL_RUN="  Or run noe in this $ENV_LABEL directly, outside a dev container (open a new shell first, so pyenv
+  and the docker group apply). Postgres, OpenFGA, Redis and Dapr run in Docker and keep their data
+  across restarts; keeping their schema in step with the branch you run is up to you:
+    cd $NOE_CHECKOUT
+    docker compose -f dev/compose.yaml -f dev/compose.cloud.yaml --env-file dev/versions.env up -d
+    cd companion_backend
+    cp env.examples/.env.example .env      # first time only
+    ./run_backend.sh --frontend --bootstrap dev@example.com
+  Open http://localhost:5173 and sign in as dev@example.com. The noe docs are the source of truth.
+  A dev container and a direct run use the same ports (5173, 8000, 8001, 9090): one at a time."
+if [ "$HEADLESS" -eq 1 ]; then
     cat <<EOF
-  Next, on the host (macOS):
-    Cursor or VS Code > Remote-SSH: Connect to Host > the VM (lima-noe, or noe@orb)
-    Open folder $NOE_DIR
+  Next, on the host (macOS or Linux):
+    Cursor or VS Code > Remote-SSH: Connect to Host > lima-$VM_NAME
+    Open folder $NOE_CHECKOUT
     Ctrl+Shift+P (Cmd+Shift+P) > Dev Containers: Reopen in Container
+$LOCAL_RUN
 EOF
     exit 0
 fi
-if [ "$NEEDS_RESTART" -eq 1 ]; then
-    warn "Restart WSL to apply wsl.conf / docker group: in Windows PowerShell run  wsl --shutdown"
-    info "then open Ubuntu again."
-fi
 cat <<EOF
   Next:
-    cd $NOE_DIR
+    cd $NOE_CHECKOUT
     code .        # or: cursor .
     Ctrl+Shift+P > Dev Containers: Reopen in Container
   Start the editor from this Ubuntu shell, so it inherits SSH_AUTH_SOCK.
@@ -632,6 +857,7 @@ EOF
 if [ "$SSH_SERVER" -eq 1 ]; then
     cat <<EOF
   Or use Cursor/VS Code installed on Windows: Remote-SSH: Connect to Host > noe-wsl,
-  then open $NOE_DIR and Reopen in Container.
+  then open $NOE_CHECKOUT and Reopen in Container.
 EOF
 fi
+printf '%s\n' "$LOCAL_RUN"

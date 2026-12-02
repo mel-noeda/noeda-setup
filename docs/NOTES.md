@@ -6,10 +6,12 @@ for the *why* and for problems already solved. Entries are dated and kept as wri
 ones may describe things that have since changed.
 
 **Names changed since these notes were written:**
-`03-setup-ubuntu.sh` is now `02-setup-ubuntu.sh`; `02-uninstall-tools.ps1` is now
+`03-setup-ubuntu.sh` became `02-setup-ubuntu.sh`, which is now `02-install-toolchain.sh`
+(2026-12-02); `macos/01-install-lima.sh` is now `01-install-lima.sh` and also covers Linux hosts;
+`macos/01-install-orbstack.sh` was removed (2026-12-02); `02-uninstall-tools.ps1` is now
 `scripts/win-tools.ps1` (it can install as well as remove); `01-install-tools.ps1` (Chocolatey,
-Docker Desktop) no longer exists; see below. `02-setup-ubuntu.sh` no longer installs Homebrew, pyenv or Python (see 2026-11-24): the
-developer sets up pyenv after cloning noe.
+Docker Desktop) no longer exists; see below. pyenv and Python were dropped from the Ubuntu script
+on 2026-11-24 and came back, without Homebrew, on 2026-12-02.
 
 ## Superseded: the Docker Desktop + Chocolatey approach (2026-11-20)
 
@@ -363,6 +365,86 @@ so the extra layer is optional. Options, lightest first:
 Recommendation if a VM is wanted on Linux: **Lima**, so Mac and Linux share one route and one
 script. Otherwise install directly; the uid-1000 rule applies there too (the first user on most
 distros is uid 1000).
+
+## 2026-12-02: one setup for macOS, Linux and Windows, with the noe toolchain in the VM
+
+**Goal:** as close to one click as possible on every host. The VM (Lima on macOS and Linux, WSL
+on Windows) is the noe host. In it the developer runs noe either directly (Python, Node and Dapr
+sidecars in the VM; Postgres, OpenFGA, Redis and Dapr as a long-lived Compose project) or in dev
+containers (one Compose project per checkout and branch). The "toolchain" is everything needed to
+start working on noe, up to and including pyenv and the backend virtualenv.
+
+**Decisions:**
+
+- `02-setup-ubuntu.sh` is now **`02-install-toolchain.sh`**. After cloning noe it installs the
+  toolchain at the versions in the checkout's `dev/versions.env`: Node.js, pnpm, Dapr CLI +
+  `daprd`, OpenFGA CLI, Terraform, pyenv + Python, and `companion_backend/.venv`. `gcloud`
+  (Google's apt repo) and `psql` (Ubuntu's client, as noe's image uses outside Debian bookworm)
+  come from apt with the rest.
+- **noe's own `.devcontainer/install_toolchain.sh` is not called.** Its Linux installers are
+  written for the image build: they run as root, `install_dapr.sh` does `su vscode` (no such
+  user in the VM), and the Python step builds `/opt/venv` from `/tmp/reqs`. A direct run needs
+  `companion_backend/.venv` instead (`run_backend.sh` without `NOE_DEVCONTAINER=1`). So this repo
+  installs the same tools from the same sources, with noe's pins. Converging (making noe's Linux
+  installers usable on a plain host) would be an upstream change to noe.
+- **pyenv is back, without Homebrew** (see 2026-11-24 for why Homebrew went): a plain
+  `git clone` of pyenv into `~/.pyenv`, updated with `git pull` on later runs so
+  `pyenv install 3.12` finds new patch releases. The `~/.bashrc` block runs `pyenv init`. If
+  `~/.pyenv` exists without `bin/pyenv` (a Homebrew-era leftover), the script stops and asks to
+  move it aside. The script sets `pyenv global` only when it is still `system`.
+- **The virtualenv** gets `requirements.txt`, `requirements_api.txt` and `requirements_dev.txt`,
+  the set noe's image installs. A hash of every `requirements*.txt` is stored in
+  `.venv/.noeda-setup-requirements.sha256`; pip runs again only when it changes. A venv on another
+  Python minor is recreated.
+- **Worktree layouts:** when `~/work/noe` is a bare repository with worktrees (`.bare`, `main`,
+  ...), `dev/versions.env` and the venv come from the worktree on `main`. The checkout test now
+  accepts a `.git` file as well as a directory.
+- **`/etc/hosts`:** `run_backend.sh` needs `dapr-scheduler` → `127.0.0.1` for a direct run. The
+  script runs noe's `companion_backend/scripts/infra/add_dapr_scheduler_host.sh`. On WSL it also
+  sets `[network] generateHosts=false`, because WSL rewrites `/etc/hosts` at every start
+  otherwise. On Lima the entry survives a VM restart (checked).
+- **Every step checks first** and the script ends with a table: component, version, and
+  installed / updated (was X) / present. Downloads are checksum-checked where the vendor
+  publishes sums (Node.js, Terraform, Lima).
+- **`01-install-lima.sh` moved to the top level and covers Linux:** on Linux it checks `/dev/kvm`
+  (adds the user to `kvm` if needed and asks for a re-login), installs QEMU with apt, dnf or
+  pacman, and creates the VM with `--vm-type qemu`; on macOS it keeps `vz` + Rosetta. Lima 2.x
+  comes from Homebrew when present, otherwise from Lima's GitHub release archive (checksum
+  checked) into `/usr/local`, so a fresh Mac no longer needs Homebrew. It refuses to run in WSL.
+  It passes the VM name to the toolchain script (`NOEDA_VM_NAME`) for its messages.
+- **OrbStack dropped:** paid licence for commercial use, shares the Mac's files with no way to
+  turn that off, and its SSH proxy questions were never answered. Lima is the only VM route on
+  macOS and Linux.
+- **Windows keeps two user-run steps:** `01-install-wsl.ps1` (needs admin and a reboot), then
+  `02-install-toolchain.sh` in Ubuntu.
+
+**Tested on this Mac (Apple silicon, macOS 27.2.1, Lima 2.2.1, existing VM `noe`, Ubuntu 26.04
+arm64):**
+
+- `bash 01-install-lima.sh` end to end. The VM already had Node, pnpm, Dapr CLI, fga, Terraform,
+  `gcloud` and `psql` (from an earlier manual install); all were detected as present. It
+  installed `daprd` (slim init), pyenv 2.8.15, Python 3.12.16 (built in about 45 s) and the
+  venv (about 80 s). Whole run: 2 min 20 s. A rerun: 8 s, everything present.
+- **Found and fixed:** the first run wrote its own Google Cloud apt source with a different key
+  path from the existing `google-cloud-sdk.list` (Google's and noe's names), and apt refused both
+  ("Conflicting values set for option Signed-By"). The script now uses Google's names
+  (`/etc/apt/sources.list.d/google-cloud-sdk.list`, `/usr/share/keyrings/cloud.google.gpg`).
+- Venv imports (`fastapi`, `dapr`, `sqlmodel`, `asyncpg`, `openfga_sdk`, `livekit.agents`,
+  `pytest`, `testcontainers`), `docker compose ... config` for the direct-run stack, and
+  `run_backend.sh --help`: OK. pip warns that `livekit-agents 1.1.7` has no `cerebras` extra
+  (noe's `requirements_voice.txt`; harmless).
+- Answered from the 2026-11-24 open questions: Ubuntu 26.04 in Lima has `ssh-agent.socket`;
+  uid 1000 works; `anysphere.remote-ssh` and `ms-vscode-remote.remote-ssh` are the right IDs.
+
+**Not yet tested:** a fresh VM from scratch (the first-run prompts inside `limactl shell`), a
+Linux host (KVM/QEMU path, the Lima release install), the toolchain part on WSL, and a full
+direct run of noe (`docker compose ... up` + `run_backend.sh --frontend --bootstrap`) in the VM.
+
+**Port clash to keep in mind:** a dev container publishes 5173, 8000, 8001 and 9090 on the VM's
+`127.0.0.1` (one open folder owns them, per noe's `.devcontainer/compose.yaml`), and a direct run
+uses the same ports. Only one dev container, or the direct run, can serve the app at a time. The
+databases do not clash: each dev container's are on its own network, and the direct run's are
+published on 5439, 6379, 8080, 50005 and 50006.
 
 ## Reference: a dev container compared with a dev VM
 

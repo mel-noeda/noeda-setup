@@ -1,5 +1,5 @@
 # Noeda developer workstation - step 1 (Windows): install WSL2 + Ubuntu. Nothing else.
-# Everything else (Docker, Git, GitHub CLI, editors) is installed inside Ubuntu by 02-setup-ubuntu.sh.
+# Everything else (Docker, Git, GitHub CLI, editors, the noe toolchain) is installed inside Ubuntu by 02-install-toolchain.sh.
 #
 # Usage:  powershell -ExecutionPolicy Bypass -File .\01-install-wsl.ps1
 # On a fresh machine run it twice: the first run installs WSL (then reboot), the second installs Ubuntu.
@@ -48,8 +48,8 @@ wsl --install -d Ubuntu
 $distros = @(wsl --list --quiet 2>$null | ForEach-Object { ($_ -replace "`0", '').Trim() } | Where-Object { $_ })
 
 # This folder as Ubuntu sees it (C:\Users\Jo\x -> /mnt/c/Users/Jo/x), quoted for bash.
-$linuxPath = '/mnt/c/<path-to>/noeda-setup/02-setup-ubuntu.sh'
-$setupScript = Join-Path $PSScriptRoot '02-setup-ubuntu.sh'
+$linuxPath = '/mnt/c/<path-to>/noeda-setup/02-install-toolchain.sh'
+$setupScript = Join-Path $PSScriptRoot '02-install-toolchain.sh'
 if ($setupScript -match '^([A-Za-z]):\\(.*)$') {
     $linuxPath = '/mnt/' + $Matches[1].ToLower() + '/' + ($Matches[2] -replace '\\', '/')
 }
@@ -62,7 +62,7 @@ if ($distros -contains 'Ubuntu') {
     Write-Host '  1. Open Ubuntu (Windows Terminal > the down-arrow menu > Ubuntu, or Win+R:  wsl ~).'
     Write-Host '     The first start asks you to create your Linux username and password.'
     Write-Host '     (Start-menu search may also show a Microsoft Store "Ubuntu" app - do not install that.)'
-    Write-Host "  2. In Ubuntu, run:  bash $linuxPath 2>&1 | tee ~/setup-ubuntu.log"
+    Write-Host "  2. In Ubuntu, run:  bash $linuxPath 2>&1 | tee ~/install-toolchain.log"
 } else {
     Write-Host 'WSL is installed but Ubuntu is not yet.' -ForegroundColor Yellow
     Write-Host 'Next: REBOOT, then run this script again to install Ubuntu.' -ForegroundColor Yellow
